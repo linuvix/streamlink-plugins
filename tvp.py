@@ -13,8 +13,10 @@ $notes Some live streams and VODs may be geo-restricted. Authentication is not s
 from __future__ import annotations
 
 import re
+import time
+from urllib.parse import urlparse
 
-from streamlink.exceptions import NoStreamsError
+from streamlink.exceptions import NoStreamsError, PluginError
 from streamlink.logger import getLogger
 from streamlink.plugin import Plugin, pluginmatcher
 from streamlink.plugin.api import validate
@@ -56,37 +58,77 @@ class TVP(Plugin):
     _URL_INFO_API_BLOCK = "https://www.tvp.info/api/info/block?device=www&id={id}"
     _URL_INFO_API_BLOCK_LIST = "https://www.tvp.info/api/info/block/list?device=www&id={id}"
 
-    def _get_formats_from_api(self, token):
-        is_geo_blocked, self.title, formats = self.session.http.get(
-            self._URL_INFO_API_TOKEN.format(token=token),
-            schema=validate.Schema(
-                validate.parse_json(),
-                {
-                    "status": "OK",
-                    "isGeoBlocked": bool,
-                    "title": str,
-                    "formats": [
-                        validate.all(
-                            {
-                                "mimeType": str,
-                                "url": validate.url(),
-                            },
-                            validate.union_get("mimeType", "url"),
-                        ),
-                    ],
-                },
-                validate.union_get("isGeoBlocked", "title", "formats"),
-            ),
-        )
-        if is_geo_blocked:
-            log.error("The content is not available in your region")
-            raise NoStreamsError
+    @staticmethod
+    def _is_cdn_forbidden_error(err):
+        """Return True only for HTTP 403 responses from the TVP/Orange CDN."""
+        response = getattr(getattr(err, "err", None), "response", None)
+        if response is None or response.status_code != 403:
+            return False
 
-        for mime_type, url in formats:
-            if mime_type == "application/x-mpegurl":
-                yield from HLSStream.parse_variant_playlist(self.session, url).items()
-            if mime_type == "application/dash+xml":
-                yield from DASHStream.parse_manifest(self.session, url).items()
+        hosts = [urlparse(response.url).hostname or ""]
+        hosts.extend(
+            urlparse(previous.url).hostname or ""
+            for previous in getattr(response, "history", [])
+        )
+        return any(
+            host.endswith(".cdn.tvp.pl") or host.endswith(".orange.pl")
+            for host in hosts
+        )
+
+    def _get_formats_from_api(self, token):
+        # TVP's token API can return a CDN URL which is intermittently rejected
+        # during startup. Fetch a fresh URL on each retry rather than reusing
+        # the URL that received the 403.
+        max_attempts = 4
+        for attempt in range(1, max_attempts + 1):
+            is_geo_blocked, self.title, formats = self.session.http.get(
+                self._URL_INFO_API_TOKEN.format(token=token),
+                schema=validate.Schema(
+                    validate.parse_json(),
+                    {
+                        "status": "OK",
+                        "isGeoBlocked": bool,
+                        "title": str,
+                        "formats": [
+                            validate.all(
+                                {
+                                    "mimeType": str,
+                                    "url": validate.url(),
+                                },
+                                validate.union_get("mimeType", "url"),
+                            ),
+                        ],
+                    },
+                    validate.union_get("isGeoBlocked", "title", "formats"),
+                ),
+            )
+            if is_geo_blocked:
+                log.error("The content is not available in your region")
+                raise NoStreamsError
+
+            retry = False
+            for mime_type, url in formats:
+                if mime_type == "application/x-mpegurl":
+                    try:
+                        yield from HLSStream.parse_variant_playlist(self.session, url).items()
+                    except PluginError as err:
+                        if not self._is_cdn_forbidden_error(err) or attempt == max_attempts:
+                            raise
+
+                        delay = 2 ** (attempt - 1)
+                        log.warning(
+                            "TVP CDN returned HTTP 403 while opening the stream; "
+                            "requesting a fresh playback URL "
+                            f"(attempt {attempt}/{max_attempts}, retrying in {delay}s)"
+                        )
+                        time.sleep(delay)
+                        retry = True
+                        break
+                elif mime_type == "application/dash+xml":
+                    yield from DASHStream.parse_manifest(self.session, url).items()
+
+            if not retry:
+                return
 
     def _get_vod(self, vod_id: str, video_type: str = "MOVIE"):
         data = self.session.http.get(
